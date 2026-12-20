@@ -49,12 +49,13 @@ function retryAfterMs(header: string | undefined): number | undefined {
 type AuthResponse = Awaited<ReturnType<typeof appleRequest>>;
 
 async function sendWithTransientRetry(
-  send: () => Promise<AuthResponse>,
+  send: (tryFreshSession: boolean) => Promise<AuthResponse>,
   onRetry?: (retry: AuthRetry) => void,
 ): Promise<AuthResponse> {
   const statuses: number[] = [];
   for (;;) {
-    const response = await send();
+    const tryFreshSession = statuses.length === AUTH_REQUEST_ATTEMPTS - 1 && !statuses.includes(429);
+    const response = await send(tryFreshSession);
     if (!isTransientAuthStatus(response.status)) return response;
 
     statuses.push(response.status);
@@ -123,14 +124,14 @@ export class Authenticator {
     private readonly existingCookies: Cookie[] = [],
   ) {}
 
-  private async connect(): Promise<AuthSession> {
+  private async connect(initialCookies: Cookie[] = this.existingCookies): Promise<AuthSession> {
     const bag = await fetchBag(this.deviceId);
     const endpoint = approvedAuthEndpoint(normalizeAuthURL(bag.authURL));
     endpoint.searchParams.set('guid', this.deviceId);
     const signer = await connectSAP();
     return {
       signer,
-      cookies: [...this.existingCookies],
+      cookies: [...initialCookies],
       storeFront: '',
       requestHost: endpoint.hostname,
       requestPath: endpoint.pathname + endpoint.search,
@@ -146,7 +147,8 @@ export class Authenticator {
     if (this.busy) throw new Error('An authentication request is already in progress');
     this.busy = true;
     try {
-      const session = (this.session ??= await this.connect());
+      let mayRefresh = !code && !this.session && this.existingCookies.length > 0;
+      let session = (this.session ??= await this.connect());
       let { cookies, storeFront, requestHost, requestPath, pod } = session;
       const deviceId = this.deviceId;
       let lastError: Error | null = null;
@@ -169,7 +171,19 @@ export class Authenticator {
 
             const plistBody = buildPlist(body);
 
-            const response = await sendWithTransientRetry(async () => {
+            const response = await sendWithTransientRetry(async (tryFreshSession) => {
+              // Only restart a saved login before 2FA. Keep the same device and retry budget.
+              if (tryFreshSession && mayRefresh) {
+                mayRefresh = false;
+                try {
+                  session = await this.connect([]);
+                } catch (error) {
+                  // Avoid replaying a failed setup through the outer authentication loop.
+                  throw new AuthenticationError(error instanceof Error ? error.message : i18n.t('errors.auth.unknownReason'));
+                }
+                this.session = session;
+                ({ cookies, storeFront, requestHost, requestPath, pod } = session);
+              }
               const headers: Record<string, string> = {
                 'Content-Type': 'application/x-apple-plist',
                 'X-Apple-ActionSignature': toBase64(await session.signer.sign(new TextEncoder().encode(plistBody))),
